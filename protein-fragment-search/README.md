@@ -5,7 +5,10 @@ full query with a selected hit. Search and comparison run locally.
 
 ## Set up and run
 
-Install the Python dependencies and run the script from this folder.
+On the repository page, select **Code → Download ZIP**, extract the download,
+and open the `protein-fragment-search` folder. It contains `protein_search.pyw`
+and the bundled database, `ss_clean.zip`. Keep both files together, then install
+the Python dependencies and run the script from that folder.
 
 ```powershell
 python -m pip install numpy numba biopython PySide6
@@ -16,11 +19,10 @@ The utility was tested with Python 3.13 on Windows.
 
 ## Choose a database
 
-Download [ss_clean.zip](https://github.com/gs-foldit-scripts/team-scripts/releases/download/protein-fragment-search-v1.1.2/ss_clean.zip)
-and place it next to `protein_search.pyw`. It contains 162,724 PDB chain records
-with secondary structure annotations. On the first search, the utility extracts
-`ss_clean.txt` beside the ZIP. Later searches use the extracted file. If you
-already have an `ss_clean.txt` in that folder, the utility uses it directly.
+The bundled `ss_clean.zip` contains 162,724 PDB chain records with secondary
+structure annotations. On the first search, the utility extracts `ss_clean.txt`
+beside the ZIP. Later searches use the extracted file. If `ss_clean.txt` is
+already present, the utility uses it directly.
 
 You can also click **Browse** and select a protein FASTA file or a ZIP containing
 one `.txt`, `.fasta`, `.fa`, or `.faa` database. The extracted file uses the ZIP's
