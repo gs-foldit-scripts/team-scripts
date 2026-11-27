@@ -27,7 +27,7 @@ from Bio.PDB.MMCIF2Dict import MMCIF2Dict
 import structure_to_bis as bis
 
 
-VERSION = "2.1.2"
+VERSION = "2.2.0"
 MAGIC = "FBS2"
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_CACHE_DIR = SCRIPT_DIR / "cache"
@@ -647,8 +647,8 @@ def run_gui(initial_source: str = "") -> int:
     chain_var = tk.StringVar()
     bis_preview_var = tk.StringVar(value="Load a structure to see the combined sequence order.")
     bis_model_var = tk.StringVar(value="1")
-    bis_ca_var = tk.StringVar(value="100")
-    bis_side_var = tk.StringVar(value="5")
+    bis_auto_coverage = ""
+    bis_side_var = tk.StringVar(value=bis_auto_coverage)
     bis_full_var = tk.BooleanVar(value=False)
     status_var = tk.StringVar(value="Paste an RCSB link or PDB ID, then click Load.")
     state: dict[str, object] = {
@@ -660,6 +660,7 @@ def run_gui(initial_source: str = "") -> int:
         "chain_ids": (),
         "available_bis_chains": (),
         "selected_bis_chain_ids": [],
+        "bis_model_chains": {},
         "payload": "",
     }
 
@@ -779,16 +780,12 @@ def run_gui(initial_source: str = "") -> int:
     ttk.Spinbox(bis_settings, from_=1, to=100, textvariable=bis_model_var, width=6).grid(
         row=0, column=1, sticky="w", padx=(8, 16)
     )
-    ttk.Label(bis_settings, text="Cα coverage %:").grid(row=0, column=2, sticky="w")
-    ttk.Spinbox(bis_settings, from_=1, to=100, textvariable=bis_ca_var, width=6).grid(
-        row=0, column=3, sticky="w", padx=(8, 16)
-    )
-    ttk.Label(bis_settings, text="Sidechain detail %:").grid(row=0, column=4, sticky="w")
-    ttk.Spinbox(bis_settings, from_=0, to=100, textvariable=bis_side_var, width=6).grid(
-        row=0, column=5, sticky="w", padx=(8, 0)
+    ttk.Label(bis_settings, text="Sidechains to export (%):").grid(row=0, column=2, sticky="w")
+    ttk.Spinbox(bis_settings, from_=0, to=100, textvariable=bis_side_var, width=10).grid(
+        row=0, column=3, sticky="w", padx=(8, 0)
     )
     ttk.Checkbutton(bis_settings, text="Also band N/C/O", variable=bis_full_var).grid(
-        row=0, column=6, sticky="w", padx=(16, 0)
+        row=0, column=4, sticky="w", padx=(16, 0)
     )
     bis_options.grid_remove()
 
@@ -802,6 +799,7 @@ def run_gui(initial_source: str = "") -> int:
     output.configure(xscrollcommand=scroll_x.set)
 
     def refresh_bis_chain_lists() -> None:
+        nonlocal bis_auto_coverage
         available = tuple(state.get("available_bis_chains") or ())
         selected = list(state.get("selected_bis_chain_ids") or ())
         counts = {chain_id: count for chain_id, count in available}
@@ -829,9 +827,19 @@ def run_gui(initial_source: str = "") -> int:
             last_position = next_position + count - 1
             ranges.append(f"{chain_id} {next_position}–{last_position}")
             next_position = last_position + 1
+        model = state["bis_model_chains"]
+        sidechain_total, sidechain_large = bis.sidechain_counts(
+            [residue for chain_id in selected for residue in model[chain_id]]
+        )
+        coverage = 100.0 * sidechain_large / sidechain_total if sidechain_total else 0.0
+        suggested = f"{coverage:.8g}"
+        if bis_side_var.get().strip() in ("", bis_auto_coverage):
+            bis_side_var.set(suggested)
+        bis_auto_coverage = suggested
         bis_preview_var.set(
             "Foldit sequence preview: " + "  →  ".join(ranges)
             + f"    Total: {next_position - 1} aa. Chain breaks are preserved."
+            + f"\nDefault: {sidechain_large}/{sidechain_total} sidechains ({suggested}%), all Cα."
         )
 
     def add_bis_chains() -> None:
@@ -903,6 +911,7 @@ def run_gui(initial_source: str = "") -> int:
                 state["chains"] = loaded.chains
                 state["available_bis_chains"] = ()
                 state["selected_bis_chain_ids"] = []
+                state["bis_model_chains"] = {}
                 path = loaded.path
                 model_number = None
             else:
@@ -913,12 +922,14 @@ def run_gui(initial_source: str = "") -> int:
                     path = local.resolve()
                 else:
                     path = load_source(source_var.get()).path
-                available = bis.available_chains(path, model_number)
+                model = bis.read_model_chains(path, model_number)
+                available = [(chain_id, len(residues)) for chain_id, residues in model.items()]
                 values = [f"{chain_id} — {count} CA" for chain_id, count in available]
                 chain_ids = tuple(chain_id for chain_id, _ in available)
                 state["loaded"] = path
                 state["chains"] = ()
                 state["available_bis_chains"] = tuple(available)
+                state["bis_model_chains"] = model
                 # A multi-chain structure starts in file order; users can remove
                 # chains or rearrange them to match the Foldit puzzle sequence.
                 state["selected_bis_chain_ids"] = list(chain_ids)
@@ -991,13 +1002,13 @@ def run_gui(initial_source: str = "") -> int:
                 available_ids = set(state.get("chain_ids") or ())
                 if any(item not in available_ids for item in chosen):
                     raise ValueError("Selected chain list contains an unavailable chain")
-                residues, terminal_segments = bis.read_chains(
-                    loaded, chosen, int(bis_model_var.get())
+                residues, terminal_segments = bis.join_chains(state["bis_model_chains"], chosen)
+                coverage = bis_side_var.get().strip()
+                side_coverage = (
+                    bis.sidechain_coverage(coverage) if coverage and coverage != bis_auto_coverage else None
                 )
-                ca_coverage = bis.ca_percent(bis_ca_var.get())
-                side_coverage = bis.percent(bis_side_var.get())
                 payload, info = bis.generate(
-                    residues, ca_coverage, side_coverage, bis_full_var.get(),
+                    residues, 100, side_coverage, bis_full_var.get(),
                     3.0, 0.6, terminal_segments,
                 )
                 safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", loaded.stem)
@@ -1006,7 +1017,8 @@ def run_gui(initial_source: str = "") -> int:
                 _atomic_write(path, (payload + "\n").encode("utf-8"))
                 summary = (
                     f"{info['residues']} aa, {info['ca']} CA bands, "
-                    f"{info['backbone']} backbone and {info['sidechain']} sidechain bands."
+                    f"{info['backbone']} backbone bands, {info['sidechain']} sidechain bands "
+                    f"from {info['sidechain_residues']}/{info['sidechain_total']} sidechains."
                 )
             root.clipboard_clear()
             root.clipboard_append(payload)
@@ -1046,6 +1058,7 @@ def run_gui(initial_source: str = "") -> int:
         state["chain_ids"] = ()
         state["available_bis_chains"] = ()
         state["selected_bis_chain_ids"] = []
+        state["bis_model_chains"] = {}
         output.delete("1.0", "end")
         chain_box.configure(values=())
         chain_var.set("")

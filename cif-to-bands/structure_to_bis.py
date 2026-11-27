@@ -21,9 +21,10 @@ from Bio.Data.PDBData import protein_letters_3to1_extended
 from Bio.PDB import MMCIFParser, PDBParser
 
 
-VERSION = "1.0.5"
+VERSION = "1.1.0"
 RHO_SHIFT = 0.001
 BACKBONE = ("N", "CA", "C", "O")
+LARGE_SIDECHAIN_ATOMS = 4
 
 # Heavy-atom ordering used by Foldit. This is the same map used by
 # Foldit Monitor/savefile_api.py for reading Foldit savefiles.
@@ -131,8 +132,15 @@ def read_chain(path: Path, chain_id: str | None, model_number: int) -> tuple[str
             raise ValueError(f"chain {chain_id!r} not found; available protein chains: {choices}")
         chosen = matches[0]
 
+    residues = _read_residues(chosen)
+    if len(residues) < 3:
+        raise ValueError("need at least three protein residues with C-alpha coordinates")
+    return chosen.id, residues
+
+
+def _read_residues(chain) -> list[Residue]:
     residues: list[Residue] = []
-    for item in chosen.get_residues():
+    for item in chain.get_residues():
         name = item.get_resname().upper()
         code = protein_letters_3to1_extended.get(name)
         if not code or "CA" not in item:
@@ -147,26 +155,56 @@ def read_chain(path: Path, chain_id: str | None, model_number: int) -> tuple[str
         residue_id = item.get_id()
         label = f"{residue_id[1]}{residue_id[2].strip()}"
         residues.append(Residue(len(residues) + 1, code, name, label, atoms))
-    if len(residues) < 3:
-        raise ValueError("need at least three protein residues with C-alpha coordinates")
-    return chosen.id, residues
+    return residues
+
+
+def read_model_chains(path: Path, model_number: int) -> dict[str, list[Residue]]:
+    model = {}
+    for chain, _ in _protein_chains(path, model_number):
+        residues = _read_residues(chain)
+        if residues:
+            model[chain.id] = residues
+    if not model:
+        raise ValueError("no protein chain with finite C-alpha coordinates found")
+    return model
 
 
 def read_chains(path: Path, chain_ids: list[str],
                 model_number: int = 1) -> tuple[list[Residue], set[int]]:
+    return join_chains(read_model_chains(path, model_number), chain_ids)
+
+
+def join_chains(model: dict[str, list[Residue]],
+                chain_ids: list[str]) -> tuple[list[Residue], set[int]]:
     """Join chains in puzzle order, leaving one virtual gap at each chain break."""
     if not chain_ids or any(not item for item in chain_ids) or len(set(chain_ids)) != len(chain_ids):
         raise ValueError("chain list must contain distinct, nonempty IDs")
     residues: list[Residue] = []
     terminal_segments: set[int] = set()
     for chain_id in chain_ids:
-        _, chain_residues = read_chain(path, chain_id, model_number)
+        if chain_id not in model:
+            choices = ", ".join(model)
+            raise ValueError(f"chain {chain_id!r} not found; available protein chains: {choices}")
+        chain_residues = model[chain_id]
         first_segment = residues[-1].segment + 2 if residues else 1
         adjusted = [replace(item, segment=first_segment + offset)
                     for offset, item in enumerate(chain_residues)]
         residues.extend(adjusted)
         terminal_segments.add(adjusted[-1].segment)
+    if len(residues) < 3:
+        raise ValueError("need at least three protein residues with C-alpha coordinates")
     return residues, terminal_segments
+
+
+def sidechain_atoms(residue: Residue) -> list[tuple[int, str]]:
+    names = ATOM_MAP.get(residue.name, "").split()
+    return [(index, name) for index, name in enumerate(names, 5) if name in residue.atoms]
+
+
+def sidechain_counts(residues: list[Residue]) -> tuple[int, int]:
+    """Count residues with measurable sidechains and the subset with four or more heavy atoms."""
+    sizes = [len(sidechain_atoms(residue)) for residue in residues]
+    return sum(size > 0 for size in sizes), sum(size >= LARGE_SIDECHAIN_ATOMS for size in sizes)
 
 
 def choose_frame(residues: list[Residue]) -> tuple[Residue, Residue, Residue, Vec, Vec, Vec]:
@@ -252,7 +290,7 @@ def make_record(residue: Residue, atom_name: str, atom_index: int, kind: str,
     )
 
 
-def generate(residues: list[Residue], ca_percent: int, sidechain_percent: int,
+def generate(residues: list[Residue], ca_percent: int, sidechain_percent: float | None,
              full_backbone: bool, backbone_strength: float,
              sidechain_strength: float,
              terminal_segments: set[int] | None = None) -> tuple[str, dict[str, object]]:
@@ -278,57 +316,62 @@ def generate(residues: list[Residue], ca_percent: int, sidechain_percent: int,
                                            backbone_strength, frame_ids, basis, origin))
                 backbone_count += 1
 
-    side_candidates: list[tuple[float, Residue, str, int]] = []
-    for residue in selected:
-        side_names = ATOM_MAP.get(residue.name, "").split()
-        flexibility = len(side_names) * (1.0 + 0.70 * CHI_COUNT.get(residue.name, 0)
-                                         + 0.15 * math.log(2.0))
-        # Foldit inserts a second backbone oxygen before the sidechain at
-        # the source chain's C-terminus; Restore adjusts this if needed.
+    side_candidates = []
+    for residue in residues:
+        atoms = sidechain_atoms(residue)
+        if atoms:
+            side_candidates.append((residue, atoms))
+    side_candidates.sort(key=lambda item: (-len(item[1]), -CHI_COUNT.get(item[0].name, 0),
+                                           item[0].segment))
+    side_total = len(side_candidates)
+    if sidechain_percent is None:
+        wanted = sum(len(atoms) >= LARGE_SIDECHAIN_ATOMS for _, atoms in side_candidates)
+        sidechain_percent = 100.0 * wanted / side_total if side_total else 0.0
+    else:
+        if not 0 <= sidechain_percent <= 100:
+            raise ValueError("sidechain percentage must be between 0 and 100")
+        wanted = math.floor(side_total * sidechain_percent / 100 + 0.5)
+        if sidechain_percent > 0 and side_total:
+            wanted = max(1, wanted)
+
+    for residue, atoms in side_candidates[:wanted]:
+        # Foldit inserts a second backbone oxygen before the sidechain at the C-terminus.
         terminal_shift = int(residue.segment in terminal_segments)
-        for layer, position in enumerate(range(len(side_names) - 1, -1, -1), 1):
-            atom_name = side_names[position]
-            if atom_name in residue.atoms:
-                index = 5 + position + terminal_shift
-                side_candidates.append((flexibility / layer ** 0.85,
-                                        residue, atom_name, index))
-    side_candidates.sort(key=lambda item: (-item[0], item[1].segment, -item[3]))
-    wanted = math.floor(len(side_candidates) * sidechain_percent / 100 + 0.5)
-    if sidechain_percent and side_candidates:
-        wanted = max(1, wanted)
-    for _, residue, atom_name, atom_index in side_candidates[:wanted]:
-        records.append(make_record(residue, atom_name, atom_index, "sc",
-                                   sidechain_strength, frame_ids, basis, origin))
+        for atom_index, atom_name in atoms:
+            records.append(make_record(residue, atom_name, atom_index + terminal_shift, "sc",
+                                       sidechain_strength, frame_ids, basis, origin))
+    sidechain_bands = len(records) - backbone_count
 
     count = len(residues)
     sequence = "".join(residue.code for residue in residues)
     indices = ".".join(str(residue.segment) for residue in residues)
     metadata = (
-        f"|bis={{{{v=1,n={residues[-1].segment},pn={count},seq={sequence},idx={indices},"
-        f"count={len(records)},ca={len(selected)},bb={backbone_count},sc={wanted},"
-        f"bbp={ca_percent},scp={sidechain_percent},full={str(full_backbone).lower()},"
+        f"|bis={{{{v=2,n={residues[-1].segment},pn={count},seq={sequence},idx={indices},"
+        f"count={len(records)},ca={len(selected)},bb={backbone_count},sc={sidechain_bands},"
+        f"bbp={ca_percent},scp={sidechain_percent:.8g},full={str(full_backbone).lower()},"
         f"exsel=false,selonly=false,o={o.segment},x={x.segment},y={y.segment},a=2,"
         f"tx=0.000000000000,ty=0.000000000000,tz={RHO_SHIFT:.12f}}}}}"
     )
     payload = "{" + ",".join(records) + "}" + metadata
     info: dict[str, object] = {
         "residues": count, "ca": len(selected), "backbone": backbone_count,
-        "sidechain": wanted, "missing_backbone": missing_backbone,
+        "sidechain": sidechain_bands, "sidechain_residues": wanted,
+        "sidechain_total": side_total, "missing_backbone": missing_backbone,
         "frame": frame_ids, "sequence": sequence,
     }
     return payload, info
 
 
-def percent(value: str) -> int:
-    number = int(value)
+def sidechain_coverage(value: str) -> float:
+    number = float(value)
     if not 0 <= number <= 100:
         raise argparse.ArgumentTypeError("percent must be between 0 and 100")
     return number
 
 
 def ca_percent(value: str) -> int:
-    number = percent(value)
-    if number == 0:
+    number = int(value)
+    if not 1 <= number <= 100:
         raise argparse.ArgumentTypeError("C-alpha percent must be between 1 and 100")
     return number
 
@@ -348,8 +391,9 @@ def main() -> int:
     parser.add_argument("--model", type=int, default=1, help="1-based model number (default: 1)")
     parser.add_argument("--ca-percent", type=ca_percent, default=100,
                         help="percent of C-alpha residues to band (default: 100)")
-    parser.add_argument("--sidechain-percent", type=percent, default=5,
-                        help="percent of available sidechain heavy atoms (default: 5)")
+    parser.add_argument("--sidechain-percent", type=sidechain_coverage,
+                        help="percent of residues with an available sidechain to export, largest first "
+                             "(default: all sidechains with at least four available heavy atoms)")
     parser.add_argument("--full-backbone", action="store_true",
                         help="also anchor N, C and O wherever coordinates exist")
     parser.add_argument("--backbone-strength", type=strength, default=3.0)
@@ -383,7 +427,8 @@ def main() -> int:
         print(f"Wrote {output.resolve()}")
         print(f"Chain {chain_id}, model {args.model}: {info['residues']} residues, "
               f"{info['ca']} CA, {info['backbone']} backbone, "
-              f"{info['sidechain']} sidechain bands; frame O/X/Y={info['frame']}")
+              f"{info['sidechain']} sidechain bands from {info['sidechain_residues']}/"
+              f"{info['sidechain_total']} sidechains; frame O/X/Y={info['frame']}")
         if info["missing_backbone"]:
             print(f"Skipped {info['missing_backbone']} missing N/C/O atom coordinates")
         print("Paste the file contents into Bands data in transfer_conformation_bis.lua "

@@ -30,6 +30,24 @@ The default **FBS2 coordinate data** output is for separate Foldit recipes such
 as PDB Conformer GAB and PDB Conformer Band Search. Use **BiS conformation bands**
 with the recipe in this bundle.
 
+## Sidechain bands
+
+The Python GUI exports all available C-alpha positions. By default, it also
+exports the sidechains that have coordinates for at least four heavy atoms.
+**Sidechains to export (%)** sets the percentage of residues with an available
+sidechain to include. The converter starts with the largest sidechains and
+saves all available heavy atoms for each included sidechain.
+
+After C-alpha alignment, **Restore** ranks the saved sidechains by how far
+their atoms are from their saved positions. The defaults are to apply bands
+to the 30% with the largest deviations and to create at most one band per
+sidechain. Adjust **Restore worst sidechains %** and **Max bands per sidechain**
+to change those limits. Enable **Don't band selected atoms** to skip selected
+residues when placing bands.
+
+The Python converter now writes BiS v2 data. The bundled Lua recipe accepts
+both v1 and v2.
+
 ## Command-line conversion
 
 Convert chain A from the first model of a local mmCIF file. Add `--force` if you

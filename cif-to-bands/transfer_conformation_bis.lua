@@ -6,13 +6,13 @@
 --   3. In the target puzzle, run this script, paste the text, press Restore.
 --
 -- No permanent bands are made during export. Six temporary BiS probes recover
--- atom coordinates in a stable residue-defined frame. Restore recreates every
--- saved endpoint in the corresponding frame of the target puzzle. Near-identical
+-- atom coordinates in a stable residue-defined frame. Restore ranks sidechains
+-- by their deviation from the saved endpoints after C-alpha alignment. Near-identical
 -- sequences are globally aligned, so small insertions/deletions are remapped.
 -- Restore fits all saved targets to selected C-alpha atoms, or automatically
 -- samples a group and removes distance-inconsistent anchors before fitting.
 
-local VERSION = "0.7.0"
+local VERSION = "0.8.1"
 
 local CA_ATOM = 2
 local BACKBONE_STRENGTH = 3.0
@@ -24,6 +24,9 @@ local TWO_PI = 2.0 * PI
 
 local DEFAULT_CA_PERCENT = 100
 local DEFAULT_SIDECHAIN_PERCENT = 5
+local DEFAULT_RESTORE_SIDECHAIN_PERCENT = 30
+local DEFAULT_BANDS_PER_SIDECHAIN = 1
+local MAX_BANDS_PER_SIDECHAIN = 10 -- Trp has ten sidechain heavy atoms.
 local DEFAULT_FULL_BACKBONE = false
 local DEFAULT_EXCLUDE_SELECTED = false
 local DEFAULT_SELECTED_ONLY = false
@@ -222,7 +225,7 @@ end
 
 local function filter_candidates_by_selection(candidates, exclude_selected, selected_only)
     if exclude_selected and selected_only then
-        return nil, nil, "Exclude selected and Band selected only cannot both be enabled"
+        return nil, nil, "Don't band selected atoms and Band selected only cannot both be enabled"
     end
     if not exclude_selected and not selected_only then return candidates, nil, nil end
     if not selection or not selection.IsSelected then
@@ -763,7 +766,7 @@ end
 local function export_payload(ca_percent, sidechain_percent, full_backbone,
     exclude_selected, selected_only)
     if exclude_selected and selected_only then
-        return nil, "Exclude selected and Band selected only conflict; enable at most one"
+        return nil, "Don't band selected atoms conflicts with Band selected only"
     end
     local initial = band_count()
     if initial == nil then return nil, "band.GetCount failed before export" end
@@ -989,7 +992,9 @@ local function validate_payload(records, metadata)
         x = integer_value(metadata.x),
         y = integer_value(metadata.y),
     }
-    if version ~= 1 then return nil, "unsupported bis version: " .. tostring(metadata.v) end
+    if version ~= 1 and version ~= 2 then
+        return nil, "unsupported bis version: " .. tostring(metadata.v)
+    end
     if not expected_n or not expected_pn or not expected_count then
         return nil, "invalid n/pn/count metadata"
     end
@@ -1379,10 +1384,7 @@ local function align_plan(plan, align_selected)
     return result
 end
 
-local function restore_one(record)
-    local base = band_count()
-    if base == nil then return false, "band.GetCount failed" end
-
+local function attach_aligned_target(record, measuring)
     local carrier, carrier_error = checked_append(function()
         return band.Add(
             record.og, record.xs, record.ys,
@@ -1391,27 +1393,137 @@ local function restore_one(record)
         )
     end)
     if not carrier then
-        cleanup_tail(base)
-        return false, "carrier: " .. tostring(carrier_error)
+        return nil, nil, "carrier: " .. tostring(carrier_error)
     end
     local neutral_ok, neutral_error = pcall(band.SetStrength, carrier, 0.0)
     if not neutral_ok then
-        cleanup_tail(base)
-        return false, "neutralize carrier: " .. tostring(neutral_error)
+        return nil, nil, "neutralize carrier: " .. tostring(neutral_error)
     end
 
     local child, child_error = checked_append(function()
         return band.AddToBandEndpoint(record.rb, carrier, record.ab)
     end)
     if not child then
-        cleanup_tail(base)
-        return false, "attachment: " .. tostring(child_error)
+        return nil, nil, "attachment: " .. tostring(child_error)
+    end
+    if measuring then
+        local ok, err = pcall(band.SetStrength, child, 0.0)
+        if not ok then return nil, nil, "neutralize probe: " .. tostring(err) end
     end
 
     local resolved_atom = safe_number(band.GetAtomBase, child)
     if resolved_atom == nil or math.floor(resolved_atom + 0.5) ~= record.ab then
+        return nil, nil, string.format("atom %d resolved as %s", record.ab, tostring(resolved_atom))
+    end
+    return carrier, child
+end
+
+local function rank_sidechains(groups, percent, max_bands)
+    if percent == 0 or #groups == 0 then return {}, 0, 0 end
+    local initial = band_count()
+    if initial == nil then return nil, "band.GetCount failed before sidechain measurements" end
+    -- DeleteAll(true) also removes recipe bands that existed before this run.
+    local bulk_cleanup = band.DeleteAll and safe_number(band.GetCount, true) == 0
+    local ranked, failed = {}, 0
+    set_undo(false)
+    local ok, err = pcall(function()
+        for index, group in ipairs(groups) do
+            local squared = 0.0
+            local measured = 0
+            for _, record in ipairs(group.records) do
+                local _, child, probe_error = attach_aligned_target(record, true)
+                local length = child and finite_number(safe_number(band.GetLength, child))
+                if length == nil or length < 0 then
+                    failed = failed + 1
+                    if failed <= 5 then
+                        printf("[RESTORE] sidechain seg %d atom %d skipped: %s",
+                            record.rb, record.ab, probe_error or "invalid band length")
+                    end
+                    break
+                end
+                record.deviation = length
+                measured = measured + 1
+                squared = squared + length * length
+            end
+            if measured == #group.records then
+                group.mean_squared = squared / measured
+                ranked[#ranked + 1] = group
+            end
+            if index % 50 == 0 then
+                printf("[RESTORE] measured sidechains %d/%d", index, #groups)
+            end
+        end
+    end)
+    if bulk_cleanup and (band_count() or initial) > initial then pcall(band.DeleteAll, true) end
+    local cleaned = cleanup_tail(initial)
+    set_undo(true)
+    if not cleaned then return nil, "could not remove temporary sidechain measurement bands" end
+    if not ok then return nil, tostring(err) end
+
+    table.sort(ranked, function(a, b)
+        if a.mean_squared ~= b.mean_squared then return a.mean_squared > b.mean_squared end
+        return a.segment < b.segment
+    end)
+    local wanted = math.min(#ranked, math.max(1, round_int(#ranked * percent / 100.0)))
+    local chosen = {}
+    for i = 1, wanted do
+        local records = ranked[i].records
+        if #records > max_bands then
+            table.sort(records, function(a, b)
+                if a.deviation ~= b.deviation then return a.deviation > b.deviation end
+                return a.source_record < b.source_record
+            end)
+        end
+        for j = 1, math.min(#records, max_bands) do chosen[records[j]] = true end
+    end
+    return chosen, #ranked, wanted
+end
+
+local function filter_restore_records(plan, sidechain_percent, max_bands, exclude_selected)
+    local eligible, _, selection_error = filter_candidates_by_selection(
+        plan.target_candidates, exclude_selected, false
+    )
+    if not eligible then return nil, selection_error end
+    local allowed = {}
+    for _, segment in ipairs(eligible) do allowed[segment] = true end
+
+    local groups, by_segment, skipped_selected = {}, {}, 0
+    for _, record in ipairs(plan.records) do
+        local segment = record.rb
+        if not allowed[segment] then
+            skipped_selected = skipped_selected + 1
+        elseif record.k == "sc" then
+            local group = by_segment[segment]
+            if not group then
+                group = { segment = segment, records = {} }
+                groups[#groups + 1], by_segment[segment] = group, group
+            end
+            group.records[#group.records + 1] = record
+        end
+    end
+    local chosen, measured, wanted = rank_sidechains(groups, sidechain_percent, max_bands)
+    if not chosen then return nil, measured end
+    printf("[RESTORE] sidechains: requested=%d%% candidates=%d measured=%d kept=%d max-bands=%d",
+        sidechain_percent, #groups, measured, wanted, max_bands)
+    if exclude_selected then
+        printf("[RESTORE] skipped %d records on selected segments", skipped_selected)
+    end
+    local filtered = {}
+    for _, record in ipairs(plan.records) do
+        if allowed[record.rb] and (record.k ~= "sc" or chosen[record]) then
+            filtered[#filtered + 1] = record
+        end
+    end
+    return filtered
+end
+
+local function restore_one(record)
+    local base = band_count()
+    if base == nil then return false, "band.GetCount failed" end
+    local carrier, child, err = attach_aligned_target(record, false)
+    if not carrier then
         cleanup_tail(base)
-        return false, string.format("atom %d resolved as %s", record.ab, tostring(resolved_atom))
+        return false, err
     end
 
     local configured, configure_error = pcall(function()
@@ -1435,7 +1547,7 @@ local function restore_one(record)
     return true
 end
 
-local function restore_payload(input, align_selected)
+local function restore_payload(input, align_selected, sidechain_percent, max_bands, exclude_selected)
     local records, metadata, parse_error = parse_payload(input)
     if not records then return false, parse_error end
     local plan, validation_error = validate_payload(records, metadata)
@@ -1466,6 +1578,9 @@ local function restore_payload(input, align_selected)
     end
     printf("[RESTORE] validated %d/%d records; target frame O=%d X=%d Y=%d",
         #plan.records, #records, plan.frame.o, plan.frame.x, plan.frame.y)
+    local eligible, filter_error = filter_restore_records(plan, sidechain_percent, max_bands, exclude_selected)
+    if not eligible then return false, filter_error end
+    local skipped = #records - #eligible
     local initial = band_count()
     if initial == nil then return false, "band.GetCount failed before restore" end
 
@@ -1473,7 +1588,7 @@ local function restore_payload(input, align_selected)
     local first_errors = {}
     set_undo(false)
     local loop_ok, loop_error = pcall(function()
-        for index, record in ipairs(plan.records) do
+        for index, record in ipairs(eligible) do
             local ok, err = restore_one(record)
             if ok then
                 created = created + 1
@@ -1506,14 +1621,14 @@ local function restore_payload(input, align_selected)
         end
         if not rolled_back then
             return false, string.format("%d of %d bands failed and rollback was incomplete",
-                failed, #plan.records)
+                failed, #eligible)
         end
         return false, string.format("%d of %d bands failed; no imported bands were kept",
-            failed, #plan.records)
+            failed, #eligible)
     end
 
     printf("[RESTORE] done: created=%d skipped=%d failed=0 bands=%d->%s",
-        created, plan.skipped_unmapped + plan.skipped_sidechain,
+        created, skipped,
         initial, tostring(band_count()))
     return true
 end
@@ -1526,6 +1641,8 @@ local function run_dialog()
 
     local ca_percent = DEFAULT_CA_PERCENT
     local sidechain_percent = DEFAULT_SIDECHAIN_PERCENT
+    local restore_sidechain_percent = DEFAULT_RESTORE_SIDECHAIN_PERCENT
+    local restore_bands_per_sidechain = DEFAULT_BANDS_PER_SIDECHAIN
     local full_backbone = DEFAULT_FULL_BACKBONE
     local exclude_selected = DEFAULT_EXCLUDE_SELECTED
     local selected_only = DEFAULT_SELECTED_ONLY
@@ -1535,11 +1652,15 @@ local function run_dialog()
     while true do
         local ask = dialog.CreateDialog("BiS Conformation Transfer v" .. VERSION)
         dialog.AddLabel("Source: Export/copy. Target: paste/Restore; small indels auto-align.")
-        ask.ca = dialog.AddSlider("C-alpha coverage (%)", ca_percent, 1, 100, 0)
-        ask.side = dialog.AddSlider("Sidechain detail (%)", sidechain_percent, 0, 100, 0)
-        ask.full = dialog.AddCheckbox("Also anchor N/C/O (exact backbone, more bands)", full_backbone)
-        ask.exclude = dialog.AddCheckbox("Exclude selected", exclude_selected)
-        ask.only = dialog.AddCheckbox("Band selected only", selected_only)
+        ask.ca = dialog.AddSlider("Export C-alpha %", ca_percent, 1, 100, 0)
+        ask.side = dialog.AddSlider("Export sidechain %", sidechain_percent, 0, 100, 0)
+        ask.full = dialog.AddCheckbox("Export N/C/O bands", full_backbone)
+        ask.only = dialog.AddCheckbox("Export selected only", selected_only)
+        ask.restore_side = dialog.AddSlider("Restore worst sidechains %", restore_sidechain_percent, 0, 100, 0)
+        ask.restore_side_bands = dialog.AddSlider(
+            "Max bands per sidechain", restore_bands_per_sidechain, 1, MAX_BANDS_PER_SIDECHAIN, 0
+        )
+        ask.exclude = dialog.AddCheckbox("Don't band selected atoms", exclude_selected)
         ask.align = dialog.AddCheckbox("Restore: align to selected C-alpha", align_selected)
         dialog.AddLabel("Unchecked: automatic anchors with distance-outlier filtering.")
         ask.data = dialog.AddTextbox("Bands data:", serialized_text)
@@ -1550,6 +1671,8 @@ local function run_dialog()
         local action = dialog.Show(ask)
         ca_percent = clamp(round_int(ask.ca.value), 1, 100)
         sidechain_percent = clamp(round_int(ask.side.value), 0, 100)
+        restore_sidechain_percent = clamp(round_int(ask.restore_side.value), 0, 100)
+        restore_bands_per_sidechain = clamp(round_int(ask.restore_side_bands.value), 1, MAX_BANDS_PER_SIDECHAIN)
         full_backbone = ask.full.value and true or false
         exclude_selected = ask.exclude.value and true or false
         selected_only = ask.only.value and true or false
@@ -1578,7 +1701,10 @@ local function run_dialog()
         elseif action == -1 then
             print("")
             print("=== BiS conformation restore v" .. VERSION .. " ===")
-            local ok, err = restore_payload(serialized_text, align_selected)
+            local ok, err = restore_payload(
+                serialized_text, align_selected, restore_sidechain_percent, restore_bands_per_sidechain,
+                exclude_selected
+            )
             if not ok then print("[RESTORE] failed: " .. tostring(err)) end
             break
         else
